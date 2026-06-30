@@ -1,0 +1,107 @@
+"""
+model_trainer.py
+------------------
+Trains multiple classification or regression models automatically
+based on the detected task type, returning fitted model objects
+ready for evaluation.
+"""
+
+import warnings
+import pandas as pd
+
+from sklearn.linear_model import LogisticRegression, LinearRegression
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from xgboost import XGBClassifier, XGBRegressor
+from lightgbm import LGBMClassifier, LGBMRegressor
+from catboost import CatBoostClassifier, CatBoostRegressor
+
+from src.utils import get_logger
+
+LOGGER = get_logger(__name__)
+warnings.filterwarnings("ignore")
+
+
+def get_classification_models() -> dict:
+    """
+    Build the dictionary of classification models to train.
+
+    Returns:
+        Dict mapping model name -> unfitted sklearn-compatible estimator.
+    """
+    return {
+        "Logistic Regression": LogisticRegression(max_iter=1000),
+        "Decision Tree": DecisionTreeClassifier(random_state=42),
+        "Random Forest": RandomForestClassifier(n_estimators=150, random_state=42),
+        "XGBoost": XGBClassifier(
+            eval_metric="logloss", random_state=42, verbosity=0
+        ),
+        "LightGBM": LGBMClassifier(random_state=42, verbose=-1),
+        "CatBoost": CatBoostClassifier(verbose=0, random_state=42),
+    }
+
+
+def get_regression_models() -> dict:
+    """
+    Build the dictionary of regression models to train.
+
+    Returns:
+        Dict mapping model name -> unfitted sklearn-compatible estimator.
+    """
+    return {
+        "Linear Regression": LinearRegression(),
+        "Decision Tree Regressor": DecisionTreeRegressor(random_state=42),
+        "Random Forest Regressor": RandomForestRegressor(
+            n_estimators=150, random_state=42
+        ),
+        "XGBoost Regressor": XGBRegressor(random_state=42, verbosity=0),
+        "LightGBM Regressor": LGBMRegressor(random_state=42, verbose=-1),
+        "CatBoost Regressor": CatBoostRegressor(verbose=0, random_state=42),
+    }
+
+
+def train_all_models(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    task_type: str,
+    progress_callback=None,
+) -> dict:
+    """
+    Train every candidate model for the given task type.
+
+    Args:
+        X_train: Training features.
+        y_train: Training target.
+        task_type: "classification" or "regression".
+        progress_callback: Optional callable(model_name, idx, total) invoked
+            after each model finishes training, useful for Streamlit
+            progress bars.
+
+    Returns:
+        Dict mapping model name -> fitted model object. Models that fail
+        to train are skipped with a logged warning.
+    """
+    models = (
+        get_classification_models()
+        if task_type == "classification"
+        else get_regression_models()
+    )
+
+    fitted_models = {}
+    total = len(models)
+
+    for idx, (name, model) in enumerate(models.items(), start=1):
+        try:
+            LOGGER.info(f"Training {name}...")
+            model.fit(X_train, y_train)
+            fitted_models[name] = model
+        except Exception as exc:
+            LOGGER.warning(f"Skipping {name} due to training error: {exc}")
+        finally:
+            if progress_callback:
+                progress_callback(name, idx, total)
+
+    if not fitted_models:
+        raise RuntimeError("All models failed to train. Check your dataset.")
+
+    return fitted_models
