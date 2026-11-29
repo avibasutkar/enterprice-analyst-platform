@@ -8,8 +8,13 @@ and automatic top-insight extraction.
 
 import pandas as pd
 import numpy as np
-import plotly.express as px
-import plotly.graph_objects as go
+
+try:
+    import plotly.express as px
+    HAS_PLOTLY = True
+except ImportError:
+    px = None
+    HAS_PLOTLY = False
 
 from src.utils import get_logger
 
@@ -40,22 +45,43 @@ def get_correlation_heatmap(df: pd.DataFrame):
         df: Input DataFrame.
 
     Returns:
-        Plotly Figure object, or None if fewer than 2 numeric columns exist.
+        Plotly Figure object (or JSON-ready dict when plotly is not installed),
+        or None if fewer than 2 numeric columns exist.
     """
     numeric_df = df.select_dtypes(include="number")
     if numeric_df.shape[1] < 2:
         return None
 
     corr = numeric_df.corr().round(2)
-    fig = px.imshow(
-        corr,
-        text_auto=True,
-        color_continuous_scale="RdBu_r",
-        title="Correlation Heatmap",
-        aspect="auto",
-    )
-    fig.update_layout(height=500)
-    return fig
+    if HAS_PLOTLY:
+        fig = px.imshow(
+            corr,
+            text_auto=True,
+            color_continuous_scale="RdBu_r",
+            title="Correlation Heatmap",
+            aspect="auto",
+        )
+        fig.update_layout(height=500)
+        return fig
+
+    cols = corr.columns.tolist()
+    return {
+        "data": [
+            {
+                "type": "heatmap",
+                "z": corr.values.tolist(),
+                "x": cols,
+                "y": cols,
+                "colorscale": "RdBu",
+                "reversescale": True,
+                "zmin": -1,
+                "zmax": 1,
+                "text": corr.values.tolist(),
+                "texttemplate": "%{text}",
+            }
+        ],
+        "layout": {"title": {"text": "Correlation Heatmap"}, "height": 500},
+    }
 
 
 def get_distribution_chart(df: pd.DataFrame, column: str):
@@ -67,13 +93,25 @@ def get_distribution_chart(df: pd.DataFrame, column: str):
         column: Column name to plot.
 
     Returns:
-        Plotly Figure object.
+        Plotly Figure object or JSON-ready dict.
     """
-    fig = px.histogram(
-        df, x=column, nbins=40, title=f"Distribution of {column}", marginal="box"
-    )
-    fig.update_layout(height=400)
-    return fig
+    if HAS_PLOTLY:
+        fig = px.histogram(
+            df, x=column, nbins=40, title=f"Distribution of {column}", marginal="box"
+        )
+        fig.update_layout(height=400)
+        return fig
+
+    values = df[column].dropna().tolist()
+    return {
+        "data": [{"type": "histogram", "x": values, "nbinsx": 40, "name": column}],
+        "layout": {
+            "title": {"text": f"Distribution of {column}"},
+            "xaxis": {"title": column},
+            "yaxis": {"title": "count"},
+            "height": 400,
+        },
+    }
 
 
 def get_boxplot(df: pd.DataFrame, column: str, group_by: str = None):
@@ -87,14 +125,42 @@ def get_boxplot(df: pd.DataFrame, column: str, group_by: str = None):
         group_by: Optional categorical column to group by.
 
     Returns:
-        Plotly Figure object.
+        Plotly Figure object or JSON-ready dict.
     """
+    if HAS_PLOTLY:
+        if group_by and group_by in df.columns:
+            fig = px.box(df, x=group_by, y=column, title=f"{column} by {group_by}")
+        else:
+            fig = px.box(df, y=column, title=f"Boxplot of {column}")
+        fig.update_layout(height=400)
+        return fig
+
     if group_by and group_by in df.columns:
-        fig = px.box(df, x=group_by, y=column, title=f"{column} by {group_by}")
-    else:
-        fig = px.box(df, y=column, title=f"Boxplot of {column}")
-    fig.update_layout(height=400)
-    return fig
+        valid = df[[group_by, column]].dropna()
+        return {
+            "data": [
+                {
+                    "type": "box",
+                    "x": valid[group_by].astype(str).tolist(),
+                    "y": valid[column].tolist(),
+                    "name": column,
+                }
+            ],
+            "layout": {
+                "title": {"text": f"{column} by {group_by}"},
+                "xaxis": {"title": group_by},
+                "yaxis": {"title": column},
+                "height": 400,
+            },
+        }
+    return {
+        "data": [{"type": "box", "y": df[column].dropna().tolist(), "name": column}],
+        "layout": {
+            "title": {"text": f"Boxplot of {column}"},
+            "yaxis": {"title": column},
+            "height": 400,
+        },
+    }
 
 
 def get_value_counts(df: pd.DataFrame, column: str, top_n: int = 15) -> pd.DataFrame:
@@ -124,14 +190,31 @@ def get_value_counts_chart(df: pd.DataFrame, column: str, top_n: int = 15):
         top_n: Number of top categories to display.
 
     Returns:
-        Plotly Figure object.
+        Plotly Figure object or JSON-ready dict.
     """
     counts = get_value_counts(df, column, top_n)
-    fig = px.bar(
-        counts, x=column, y="count", title=f"Top {top_n} categories in {column}"
-    )
-    fig.update_layout(height=400)
-    return fig
+    if HAS_PLOTLY:
+        fig = px.bar(
+            counts, x=column, y="count", title=f"Top {top_n} categories in {column}"
+        )
+        fig.update_layout(height=400)
+        return fig
+
+    return {
+        "data": [
+            {
+                "type": "bar",
+                "x": counts[column].astype(str).tolist(),
+                "y": counts["count"].tolist(),
+            }
+        ],
+        "layout": {
+            "title": {"text": f"Top {top_n} categories in {column}"},
+            "xaxis": {"title": column},
+            "yaxis": {"title": "count"},
+            "height": 400,
+        },
+    }
 
 
 def generate_top_insights(df: pd.DataFrame, max_insights: int = 8) -> list:

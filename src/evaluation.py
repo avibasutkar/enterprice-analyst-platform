@@ -8,7 +8,13 @@ model automatically.
 
 import numpy as np
 import pandas as pd
-import plotly.figure_factory as ff
+
+try:
+    import plotly.figure_factory as ff
+    HAS_PLOTLY = True
+except ImportError:
+    ff = None
+    HAS_PLOTLY = False
 
 from sklearn.metrics import (
     accuracy_score,
@@ -147,7 +153,7 @@ def get_confusion_matrix_chart(model, X_test, y_test, class_names=None):
         class_names: Optional list of class label names for axis ticks.
 
     Returns:
-        Plotly Figure object.
+        Plotly Figure object or JSON-ready dict.
     """
     y_pred = model.predict(X_test)
     cm = confusion_matrix(y_test, y_pred)
@@ -155,17 +161,41 @@ def get_confusion_matrix_chart(model, X_test, y_test, class_names=None):
     if class_names is None:
         class_names = [str(c) for c in sorted(np.unique(y_test))]
 
-    fig = ff.create_annotated_heatmap(
-        z=cm,
-        x=list(class_names),
-        y=list(class_names),
-        colorscale="Blues",
-        showscale=True,
-    )
-    fig.update_layout(
-        title="Confusion Matrix",
-        xaxis_title="Predicted",
-        yaxis_title="Actual",
-        height=450,
-    )
-    return fig
+    if HAS_PLOTLY:
+        fig = ff.create_annotated_heatmap(
+            z=cm,
+            x=list(class_names),
+            y=list(class_names),
+            colorscale="Blues",
+            showscale=True,
+        )
+        fig.update_layout(
+            title="Confusion Matrix",
+            xaxis_title="Predicted",
+            yaxis_title="Actual",
+            height=450,
+        )
+        return fig
+
+    labels = [str(c) for c in class_names]
+    z_list = cm.tolist()
+    return {
+        "data": [
+            {
+                "type": "heatmap",
+                "z": z_list,
+                "x": labels,
+                "y": labels,
+                "colorscale": "Blues",
+                "showscale": True,
+                "text": z_list,
+                "texttemplate": "%{text}",
+            }
+        ],
+        "layout": {
+            "title": {"text": "Confusion Matrix"},
+            "xaxis": {"title": "Predicted"},
+            "yaxis": {"title": "Actual", "autorange": "reversed"},
+            "height": 450,
+        },
+    }

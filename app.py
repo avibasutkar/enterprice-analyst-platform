@@ -108,6 +108,8 @@ def _require_trained(session: dict) -> dict:
 def _figure_to_dict(fig) -> Optional[dict]:
     if fig is None:
         return None
+    if isinstance(fig, dict):
+        return sanitize_for_json(fig)
     return json.loads(fig.to_json())
 
 
@@ -603,7 +605,7 @@ def explain_model(session_id: str, payload: ExplainRequest):
         try:
             instance = X_test.iloc[[payload.row_idx]]
             exp_df = explainability.explain_single_prediction(
-                model, instance, feature_names
+                model, instance, feature_names, X_background=X_test
             )
             single_explanation = _df_records(exp_df)
         except Exception as exc:

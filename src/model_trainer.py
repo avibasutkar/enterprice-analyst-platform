@@ -11,10 +11,22 @@ import pandas as pd
 
 from sklearn.linear_model import LogisticRegression, LinearRegression
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
-from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.ensemble import (
+    HistGradientBoostingClassifier,
+    HistGradientBoostingRegressor,
+    RandomForestClassifier,
+    RandomForestRegressor,
+)
 from xgboost import XGBClassifier, XGBRegressor
 from lightgbm import LGBMClassifier, LGBMRegressor
-from catboost import CatBoostClassifier, CatBoostRegressor
+
+try:
+    from catboost import CatBoostClassifier, CatBoostRegressor
+    HAS_CATBOOST = True
+except ImportError:
+    CatBoostClassifier = None
+    CatBoostRegressor = None
+    HAS_CATBOOST = False
 
 from src.utils import get_logger
 
@@ -29,7 +41,7 @@ def get_classification_models() -> dict:
     Returns:
         Dict mapping model name -> unfitted sklearn-compatible estimator.
     """
-    return {
+    models = {
         "Logistic Regression": LogisticRegression(max_iter=1000),
         "Decision Tree": DecisionTreeClassifier(random_state=42),
         "Random Forest": RandomForestClassifier(
@@ -39,10 +51,14 @@ def get_classification_models() -> dict:
             eval_metric="logloss", random_state=42, verbosity=0, n_jobs=1
         ),
         "LightGBM": LGBMClassifier(random_state=42, verbose=-1, n_jobs=1),
-        "CatBoost": CatBoostClassifier(
-            verbose=0, random_state=42, allow_writing_files=False, thread_count=1
-        ),
     }
+    if HAS_CATBOOST:
+        models["CatBoost"] = CatBoostClassifier(
+            verbose=0, random_state=42, allow_writing_files=False, thread_count=1
+        )
+    else:
+        models["HistGradientBoosting"] = HistGradientBoostingClassifier(random_state=42)
+    return models
 
 
 def get_regression_models() -> dict:
@@ -52,7 +68,7 @@ def get_regression_models() -> dict:
     Returns:
         Dict mapping model name -> unfitted sklearn-compatible estimator.
     """
-    return {
+    models = {
         "Linear Regression": LinearRegression(),
         "Decision Tree Regressor": DecisionTreeRegressor(random_state=42),
         "Random Forest Regressor": RandomForestRegressor(
@@ -60,10 +76,16 @@ def get_regression_models() -> dict:
         ),
         "XGBoost Regressor": XGBRegressor(random_state=42, verbosity=0, n_jobs=1),
         "LightGBM Regressor": LGBMRegressor(random_state=42, verbose=-1, n_jobs=1),
-        "CatBoost Regressor": CatBoostRegressor(
-            verbose=0, random_state=42, allow_writing_files=False, thread_count=1
-        ),
     }
+    if HAS_CATBOOST:
+        models["CatBoost Regressor"] = CatBoostRegressor(
+            verbose=0, random_state=42, allow_writing_files=False, thread_count=1
+        )
+    else:
+        models["HistGradientBoosting Regressor"] = HistGradientBoostingRegressor(
+            random_state=42
+        )
+    return models
 
 
 def train_all_models(
