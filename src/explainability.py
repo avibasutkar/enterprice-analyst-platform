@@ -21,7 +21,7 @@ except ImportError:
 try:
     import shap
     HAS_SHAP = True
-except ImportError:
+except (ImportError, OSError):
     shap = None
     HAS_SHAP = False
 

@@ -12,18 +12,36 @@ import pandas as pd
 from sklearn.linear_model import LogisticRegression, LinearRegression
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 from sklearn.ensemble import (
+    ExtraTreesClassifier,
+    ExtraTreesRegressor,
+    GradientBoostingClassifier,
+    GradientBoostingRegressor,
     HistGradientBoostingClassifier,
     HistGradientBoostingRegressor,
     RandomForestClassifier,
     RandomForestRegressor,
 )
-from xgboost import XGBClassifier, XGBRegressor
-from lightgbm import LGBMClassifier, LGBMRegressor
+
+try:
+    from xgboost import XGBClassifier, XGBRegressor
+    HAS_XGBOOST = True
+except (ImportError, OSError):
+    XGBClassifier = None
+    XGBRegressor = None
+    HAS_XGBOOST = False
+
+try:
+    from lightgbm import LGBMClassifier, LGBMRegressor
+    HAS_LIGHTGBM = True
+except (ImportError, OSError):
+    LGBMClassifier = None
+    LGBMRegressor = None
+    HAS_LIGHTGBM = False
 
 try:
     from catboost import CatBoostClassifier, CatBoostRegressor
     HAS_CATBOOST = True
-except ImportError:
+except (ImportError, OSError):
     CatBoostClassifier = None
     CatBoostRegressor = None
     HAS_CATBOOST = False
@@ -47,17 +65,27 @@ def get_classification_models() -> dict:
         "Random Forest": RandomForestClassifier(
             n_estimators=150, random_state=42, n_jobs=1
         ),
-        "XGBoost": XGBClassifier(
-            eval_metric="logloss", random_state=42, verbosity=0, n_jobs=1
-        ),
-        "LightGBM": LGBMClassifier(random_state=42, verbose=-1, n_jobs=1),
     }
+    if HAS_XGBOOST:
+        models["XGBoost"] = XGBClassifier(
+            eval_metric="logloss", random_state=42, verbosity=0, n_jobs=1
+        )
+    if HAS_LIGHTGBM:
+        models["LightGBM"] = LGBMClassifier(random_state=42, verbose=-1, n_jobs=1)
     if HAS_CATBOOST:
         models["CatBoost"] = CatBoostClassifier(
             verbose=0, random_state=42, allow_writing_files=False, thread_count=1
         )
-    else:
-        models["HistGradientBoosting"] = HistGradientBoostingClassifier(random_state=42)
+
+    fallback_candidates = [
+        ("HistGradientBoosting", HistGradientBoostingClassifier(random_state=42)),
+        ("Gradient Boosting", GradientBoostingClassifier(random_state=42)),
+        ("Extra Trees", ExtraTreesClassifier(n_estimators=150, random_state=42, n_jobs=1)),
+    ]
+    for name, est in fallback_candidates:
+        if len(models) >= 6:
+            break
+        models[name] = est
     return models
 
 
@@ -74,17 +102,32 @@ def get_regression_models() -> dict:
         "Random Forest Regressor": RandomForestRegressor(
             n_estimators=150, random_state=42, n_jobs=1
         ),
-        "XGBoost Regressor": XGBRegressor(random_state=42, verbosity=0, n_jobs=1),
-        "LightGBM Regressor": LGBMRegressor(random_state=42, verbose=-1, n_jobs=1),
     }
+    if HAS_XGBOOST:
+        models["XGBoost Regressor"] = XGBRegressor(
+            random_state=42, verbosity=0, n_jobs=1
+        )
+    if HAS_LIGHTGBM:
+        models["LightGBM Regressor"] = LGBMRegressor(
+            random_state=42, verbose=-1, n_jobs=1
+        )
     if HAS_CATBOOST:
         models["CatBoost Regressor"] = CatBoostRegressor(
             verbose=0, random_state=42, allow_writing_files=False, thread_count=1
         )
-    else:
-        models["HistGradientBoosting Regressor"] = HistGradientBoostingRegressor(
-            random_state=42
-        )
+
+    fallback_candidates = [
+        ("HistGradientBoosting Regressor", HistGradientBoostingRegressor(random_state=42)),
+        ("Gradient Boosting Regressor", GradientBoostingRegressor(random_state=42)),
+        (
+            "Extra Trees Regressor",
+            ExtraTreesRegressor(n_estimators=150, random_state=42, n_jobs=1),
+        ),
+    ]
+    for name, est in fallback_candidates:
+        if len(models) >= 6:
+            break
+        models[name] = est
     return models
 
 
