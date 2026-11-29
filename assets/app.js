@@ -138,10 +138,15 @@ function renderTable(containerId, rows, highlightKey = null, highlightVal = null
 function renderPlotly(divId, figJson, emptyMessage = "Chart not available.") {
   const el = $(divId);
   if (!figJson || !figJson.data) {
+    if (el.data) {
+      Plotly.purge(el);
+    }
     el.innerHTML = `<div class="muted small" style="padding:20px;">${escapeHtml(emptyMessage)}</div>`;
     return;
   }
-  el.innerHTML = "";
+  if (!el.data) {
+    el.innerHTML = "";
+  }
   const layout = Object.assign(
     {
       paper_bgcolor: "rgba(0,0,0,0)",
@@ -590,9 +595,13 @@ function renderInsights(insightsData) {
     .map((x) => `<li>${escapeHtml(x)}</li>`)
     .join("");
   const risks = insightsData.risk_opportunity_insights || [];
-  $("insightRiskList").innerHTML = risks.length
-    ? risks.map((x) => `<li>${escapeHtml(x)}</li>`).join("")
-    : `<li class="muted">Select a target column and train models to generate risk &amp; opportunity insights.</li>`;
+  if (risks.length) {
+    $("insightRiskList").innerHTML = risks.map((x) => `<li>${escapeHtml(x)}</li>`).join("");
+  } else if (state.trainedData) {
+    $("insightRiskList").innerHTML = `<li class="muted">No significant class imbalance (&gt;80%) or missing-data (&gt;10%) risks detected for this target.</li>`;
+  } else {
+    $("insightRiskList").innerHTML = `<li class="muted">Select a target column and train models to generate risk &amp; opportunity insights.</li>`;
+  }
 }
 
 async function loadInsights() {
