@@ -6,25 +6,35 @@ Platform. Stores uploaded file metadata, model results, and overall
 user/session history so previous sessions can be reviewed.
 """
 
+import os
 import sqlite3
 import json
 from datetime import datetime
 
-from src.utils import get_logger, ensure_dir
+from src.utils import get_logger, ensure_dir, get_writable_path
 
 LOGGER = get_logger(__name__)
 
-DB_PATH = "database/app.db"
+
+def get_default_db_path() -> str:
+    """Resolve a writable SQLite database path for local or serverless execution."""
+    return os.environ.get("EPAP_DB_PATH") or get_writable_path("database", "app.db")
 
 
-def get_connection(db_path: str = DB_PATH) -> sqlite3.Connection:
+DB_PATH = get_default_db_path()
+
+
+def get_connection(db_path: str = None) -> sqlite3.Connection:
     """Open (and ensure existence of) the SQLite database connection."""
-    ensure_dir("database")
-    conn = sqlite3.connect(db_path, check_same_thread=False)
+    resolved_path = db_path or get_default_db_path()
+    parent_dir = os.path.dirname(resolved_path)
+    if parent_dir:
+        ensure_dir(parent_dir)
+    conn = sqlite3.connect(resolved_path, check_same_thread=False)
     return conn
 
 
-def init_db(db_path: str = DB_PATH) -> None:
+def init_db(db_path: str = None) -> None:
     """
     Initialize database tables if they do not already exist.
 
@@ -79,7 +89,7 @@ def init_db(db_path: str = DB_PATH) -> None:
     LOGGER.info("Database initialized.")
 
 
-def insert_dataset(file_name: str, n_rows: int, n_columns: int, db_path: str = DB_PATH) -> int:
+def insert_dataset(file_name: str, n_rows: int, n_columns: int, db_path: str = None) -> int:
     """
     Insert a record for a newly uploaded dataset.
 
@@ -104,7 +114,7 @@ def insert_model_results(
     results_df,
     task_type: str,
     best_model_name: str,
-    db_path: str = DB_PATH,
+    db_path: str = None,
 ) -> None:
     """
     Insert evaluation results for every trained model tied to a dataset.
@@ -140,7 +150,7 @@ def insert_model_results(
     )
 
 
-def log_history(action: str, details: str, db_path: str = DB_PATH) -> None:
+def log_history(action: str, details: str, db_path: str = None) -> None:
     """Record a generic action in the history table."""
     conn = get_connection(db_path)
     cur = conn.cursor()
@@ -152,7 +162,7 @@ def log_history(action: str, details: str, db_path: str = DB_PATH) -> None:
     conn.close()
 
 
-def get_all_datasets(db_path: str = DB_PATH):
+def get_all_datasets(db_path: str = None):
     """Return all dataset upload records as a list of dict rows."""
     conn = get_connection(db_path)
     conn.row_factory = sqlite3.Row
@@ -163,7 +173,7 @@ def get_all_datasets(db_path: str = DB_PATH):
     return rows
 
 
-def get_model_results_for_dataset(dataset_id: int, db_path: str = DB_PATH):
+def get_model_results_for_dataset(dataset_id: int, db_path: str = None):
     """Return all model result records for a given dataset id."""
     conn = get_connection(db_path)
     conn.row_factory = sqlite3.Row
@@ -177,7 +187,7 @@ def get_model_results_for_dataset(dataset_id: int, db_path: str = DB_PATH):
     return rows
 
 
-def get_full_history(db_path: str = DB_PATH):
+def get_full_history(db_path: str = None):
     """Return the complete action history, most recent first."""
     conn = get_connection(db_path)
     conn.row_factory = sqlite3.Row

@@ -7,9 +7,11 @@ and small formatting helpers.
 """
 
 import os
+import math
 import json
 import pickle
 import logging
+import tempfile
 from datetime import datetime
 
 import numpy as np
@@ -49,7 +51,64 @@ LOGGER = get_logger()
 # ---------------------------------------------------------------------------
 def ensure_dir(path: str) -> None:
     """Create a directory if it does not already exist."""
-    os.makedirs(path, exist_ok=True)
+    if path:
+        os.makedirs(path, exist_ok=True)
+
+
+def is_serverless_readonly() -> bool:
+    """Return True when running on Vercel or when the working directory is read-only."""
+    return bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV")) or not os.access(
+        ".", os.W_OK
+    )
+
+
+def get_writable_path(*parts: str) -> str:
+    """
+    Resolve a writable file/directory path. Uses `/tmp/epap` on Vercel/read-only
+    filesystems and relative workspace paths locally.
+    """
+    base_dir = os.environ.get("EPAP_DATA_DIR")
+    if base_dir:
+        return os.path.join(base_dir, *parts)
+    if is_serverless_readonly():
+        return os.path.join(tempfile.gettempdir(), "epap", *parts)
+    return os.path.join(*parts)
+
+
+def sanitize_for_json(value):
+    """
+    Recursively convert numpy/pandas types and non-finite floats (NaN/Inf)
+    into strict JSON-serializable Python primitives.
+    """
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return None if (math.isnan(value) or math.isinf(value)) else value
+    if isinstance(value, (np.bool_,)):
+        return bool(value)
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        fval = float(value)
+        return None if (math.isnan(fval) or math.isinf(fval)) else fval
+    if isinstance(value, (pd.Timestamp, datetime)):
+        return value.isoformat()
+    if isinstance(value, np.ndarray):
+        return [sanitize_for_json(v) for v in value.tolist()]
+    if isinstance(value, pd.Series):
+        return [sanitize_for_json(v) for v in value.tolist()]
+    if isinstance(value, pd.DataFrame):
+        return [sanitize_for_json(row) for row in value.to_dict(orient="records")]
+    if isinstance(value, dict):
+        return {str(k): sanitize_for_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_for_json(v) for v in value]
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return str(value)
 
 
 def timestamp() -> str:

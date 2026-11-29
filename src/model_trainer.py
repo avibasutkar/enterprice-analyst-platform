@@ -32,12 +32,16 @@ def get_classification_models() -> dict:
     return {
         "Logistic Regression": LogisticRegression(max_iter=1000),
         "Decision Tree": DecisionTreeClassifier(random_state=42),
-        "Random Forest": RandomForestClassifier(n_estimators=150, random_state=42),
-        "XGBoost": XGBClassifier(
-            eval_metric="logloss", random_state=42, verbosity=0
+        "Random Forest": RandomForestClassifier(
+            n_estimators=150, random_state=42, n_jobs=1
         ),
-        "LightGBM": LGBMClassifier(random_state=42, verbose=-1),
-        "CatBoost": CatBoostClassifier(verbose=0, random_state=42),
+        "XGBoost": XGBClassifier(
+            eval_metric="logloss", random_state=42, verbosity=0, n_jobs=1
+        ),
+        "LightGBM": LGBMClassifier(random_state=42, verbose=-1, n_jobs=1),
+        "CatBoost": CatBoostClassifier(
+            verbose=0, random_state=42, allow_writing_files=False, thread_count=1
+        ),
     }
 
 
@@ -52,11 +56,13 @@ def get_regression_models() -> dict:
         "Linear Regression": LinearRegression(),
         "Decision Tree Regressor": DecisionTreeRegressor(random_state=42),
         "Random Forest Regressor": RandomForestRegressor(
-            n_estimators=150, random_state=42
+            n_estimators=150, random_state=42, n_jobs=1
         ),
-        "XGBoost Regressor": XGBRegressor(random_state=42, verbosity=0),
-        "LightGBM Regressor": LGBMRegressor(random_state=42, verbose=-1),
-        "CatBoost Regressor": CatBoostRegressor(verbose=0, random_state=42),
+        "XGBoost Regressor": XGBRegressor(random_state=42, verbosity=0, n_jobs=1),
+        "LightGBM Regressor": LGBMRegressor(random_state=42, verbose=-1, n_jobs=1),
+        "CatBoost Regressor": CatBoostRegressor(
+            verbose=0, random_state=42, allow_writing_files=False, thread_count=1
+        ),
     }
 
 

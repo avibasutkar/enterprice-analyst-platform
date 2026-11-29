@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Enterprise Predictive Analytics Platform</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">EPAP</div>
+        <div>
+          <h1>Enterprise Analytics</h1>
+          <p class="muted">FastAPI ML Platform</p>
+        </div>
+      </div>
+
+      <div class="sidebar-card" id="sessionSummaryCard">
+        <div class="card-label">Active Dataset</div>
+        <div id="sidebarDatasetEmpty" class="muted small">No dataset loaded yet. Upload a file or launch a sample dataset.</div>
+        <div id="sidebarDatasetInfo" class="hidden">
+          <div class="summary-title" id="sbFileName">-</div>
+          <div class="summary-meta">
+            <span>Rows: <strong id="sbRows">-</strong></span>
+            <span>Cols: <strong id="sbCols">-</strong></span>
+          </div>
+          <div class="summary-meta">
+            <span>Target: <strong id="sbTarget">Not set</strong></span>
+            <span>Task: <strong id="sbTask">-</strong></span>
+          </div>
+          <div class="best-pill hidden" id="sbBestModel">Best: -</div>
+        </div>
+      </div>
+
+      <div class="sidebar-card">
+        <div class="card-label">Quick Sample Datasets</div>
+        <div id="sampleButtons" class="sample-stack">
+          <button class="btn btn-secondary btn-sm" data-sample="telco_churn">Telco Churn (Classification)</button>
+          <button class="btn btn-secondary btn-sm" data-sample="house_prices">House Prices (Regression)</button>
+          <button class="btn btn-secondary btn-sm" data-sample="fraud_risk">Fraud Risk (Classification)</button>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <a href="/docs" target="_blank" rel="noopener" class="api-link">Swagger API Docs (/docs)</a>
+        <div class="muted small">Scikit-learn · XGBoost · LightGBM · CatBoost · SHAP</div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <h2>Enterprise Predictive Analytics Platform</h2>
+          <p class="muted">Automated validation, EDA, 6-model AutoML comparison, SHAP explainability, chat & PDF reports</p>
+        </div>
+        <div class="status-badge" id="globalStatusBadge">Ready</div>
+      </header>
+
+      <div id="toastBanner" class="toast hidden"></div>
+
+      <!-- 10-Tab Navigation -->
+      <nav class="tab-bar" role="tablist">
+        <button class="tab-btn active" data-tab="upload">1. Upload</button>
+        <button class="tab-btn" data-tab="validation">2. Validation</button>
+        <button class="tab-btn" data-tab="eda">3. EDA</button>
+        <button class="tab-btn" data-tab="training">4. Train Models</button>
+        <button class="tab-btn" data-tab="evaluation">5. Evaluation</button>
+        <button class="tab-btn" data-tab="explainability">6. Explainability</button>
+        <button class="tab-btn" data-tab="insights">7. AI Insights</button>
+        <button class="tab-btn" data-tab="chat">8. Chat</button>
+        <button class="tab-btn" data-tab="reports">9. Reports</button>
+        <button class="tab-btn" data-tab="history">10. History</button>
+      </nav>
+
+      <!-- TAB 1: UPLOAD -->
+      <section class="tab-panel active" id="tab-upload">
+        <div class="panel-card">
+          <h3>Upload Tabular Dataset</h3>
+          <p class="muted">Upload a CSV or Excel file (up to 4 MB) or pick a built-in sample dataset from the sidebar.</p>
+          <div class="upload-zone" id="uploadZone">
+            <input type="file" id="fileInput" accept=".csv,.xlsx,.xls" class="hidden" />
+            <div class="upload-prompt">
+              <div class="upload-icon">+</div>
+              <div><strong>Click to choose a CSV / Excel file</strong> or drag &amp; drop here</div>
+              <div class="muted small">Supports .csv, .xlsx, .xls</div>
+            </div>
+          </div>
+        </div>
+
+        <div id="uploadResultSection" class="hidden">
+          <div class="kpi-grid">
+            <div class="kpi-card"><span class="kpi-label">Rows</span><span class="kpi-value" id="kpiRows">-</span></div>
+            <div class="kpi-card"><span class="kpi-label">Columns</span><span class="kpi-value" id="kpiCols">-</span></div>
+            <div class="kpi-card"><span class="kpi-label">Memory</span><span class="kpi-value" id="kpiMemory">-</span></div>
+            <div class="kpi-card"><span class="kpi-label">Numeric / Categorical</span><span class="kpi-value" id="kpiSplit">-</span></div>
+          </div>
+
+          <div class="panel-card">
+            <h3>Dataset Preview (Top 25 Rows)</h3>
+            <div class="table-wrap" id="previewTableWrap"></div>
+          </div>
+
+          <div class="panel-card">
+            <h3>Column Data Types</h3>
+            <div class="table-wrap" id="dtypesTableWrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: VALIDATION -->
+      <section class="tab-panel" id="tab-validation">
+        <div class="empty-gate" id="valEmptyGate">Upload or load a dataset first in the Upload tab.</div>
+        <div id="valContent" class="hidden">
+          <div class="panel-card target-card">
+            <div>
+              <h3>Target Column Selection</h3>
+              <p class="muted">Select and validate the column you want to predict before model training.</p>
+            </div>
+            <div class="inline-controls">
+              <select id="targetColumnSelect" class="select-input"></select>
+              <button id="validateTargetBtn" class="btn btn-primary">Validate Target</button>
+            </div>
+            <div id="targetValidationMsg" class="inline-feedback hidden"></div>
+          </div>
+
+          <div class="kpi-grid">
+            <div class="kpi-card"><span class="kpi-label">Duplicate Rows</span><span class="kpi-value" id="kpiDuplicates">-</span></div>
+            <div class="kpi-card"><span class="kpi-label">Duplicate %</span><span class="kpi-value" id="kpiDuplicatesPct">-</span></div>
+          </div>
+
+          <div class="panel-card">
+            <h3>Missing Values</h3>
+            <div class="table-wrap" id="missingTableWrap"></div>
+          </div>
+
+          <div class="panel-card">
+            <h3>Outlier Detection (IQR Method)</h3>
+            <div class="table-wrap" id="outliersTableWrap"></div>
+          </div>
+
+          <div class="panel-card">
+            <h3>Data Type &amp; Cardinality Summary</h3>
+            <div class="table-wrap" id="cardinalityTableWrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: EDA -->
+      <section class="tab-panel" id="tab-eda">
+        <div class="empty-gate" id="edaEmptyGate">Upload or load a dataset first to explore distributions and correlations.</div>
+        <div id="edaContent" class="hidden">
+          <div class="panel-card">
+            <h3>Auto-Generated EDA Insights</h3>
+            <ul id="edaInsightsList" class="bullet-list"></ul>
+          </div>
+
+          <div class="panel-card">
+            <h3>Summary Statistics</h3>
+            <div class="table-wrap" id="edaSummaryTableWrap"></div>
+          </div>
+
+          <div class="panel-card">
+            <h3>Correlation Heatmap</h3>
+            <div id="corrHeatmapChart" class="chart-box"></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="panel-card">
+              <div class="card-header-row">
+                <h3>Distribution Chart</h3>
+                <select id="edaDistCol" class="select-input compact"></select>
+              </div>
+              <div id="distChart" class="chart-box"></div>
+            </div>
+
+            <div class="panel-card">
+              <div class="card-header-row">
+                <h3>Boxplot</h3>
+                <div class="inline-controls">
+                  <select id="edaBoxCol" class="select-input compact"></select>
+                  <select id="edaGroupCol" class="select-input compact"></select>
+                </div>
+              </div>
+              <div id="boxChart" class="chart-box"></div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-header-row">
+              <h3>Categorical Value Counts</h3>
+              <select id="edaCatCol" class="select-input compact"></select>
+            </div>
+            <div id="valueCountsChart" class="chart-box"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: MODEL TRAINING -->
+      <section class="tab-panel" id="tab-training">
+        <div class="empty-gate" id="trainEmptyGate">Upload a dataset and validate a target column in Validation first.</div>
+        <div id="trainContent" class="hidden">
+          <div class="panel-card">
+            <h3>AutoML Training Configuration</h3>
+            <p class="muted">Trains 6 models automatically (Linear/Logistic, Decision Tree, Random Forest, XGBoost, LightGBM, CatBoost).</p>
+            <div class="train-controls">
+              <div>
+                <label class="field-label">Selected Target</label>
+                <div class="pill" id="trainTargetBadge">-</div>
+              </div>
+              <div>
+                <label class="field-label" for="testSizeSlider">Test Split: <strong id="testSizeValue">20%</strong></label>
+                <input type="range" id="testSizeSlider" min="0.1" max="0.4" step="0.05" value="0.2" />
+              </div>
+              <button id="trainBtn" class="btn btn-primary">Run Preprocessing &amp; Train All 6 Models</button>
+            </div>
+            <div id="trainStatusMsg" class="inline-feedback hidden"></div>
+          </div>
+
+          <div id="trainResultsPreview" class="panel-card hidden">
+            <h3>Latest Training Summary</h3>
+            <div class="kpi-grid">
+              <div class="kpi-card"><span class="kpi-label">Detected Task</span><span class="kpi-value" id="kpiTaskType">-</span></div>
+              <div class="kpi-card"><span class="kpi-label">Best Model</span><span class="kpi-value" id="kpiBestModel">-</span></div>
+              <div class="kpi-card"><span class="kpi-label">Train / Test Rows</span><span class="kpi-value" id="kpiSplitRows">-</span></div>
+            </div>
+            <div class="table-wrap" id="trainResultsTableWrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: EVALUATION & LIVE PREDICT -->
+      <section class="tab-panel" id="tab-evaluation">
+        <div class="empty-gate" id="evalEmptyGate">Train models first in the Train Models tab.</div>
+        <div id="evalContent" class="hidden">
+          <div class="panel-card">
+            <div class="card-header-row">
+              <h3>Model Comparison Table</h3>
+              <span class="best-pill" id="evalBestBadge">Best: -</span>
+            </div>
+            <div class="table-wrap" id="evalTableWrap"></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="panel-card">
+              <h3>Primary Metric Comparison</h3>
+              <div id="metricBarChart" class="chart-box"></div>
+            </div>
+
+            <div class="panel-card" id="cmCard">
+              <div class="card-header-row">
+                <h3>Confusion Matrix</h3>
+                <select id="cmModelSelect" class="select-input compact"></select>
+              </div>
+              <div id="cmChart" class="chart-box"></div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-header-row">
+              <h3>Live Single-Record Prediction</h3>
+              <select id="predictModelSelect" class="select-input compact"></select>
+            </div>
+            <form id="predictForm" class="predict-grid"></form>
+            <div class="predict-actions">
+              <button type="button" id="predictBtn" class="btn btn-primary">Predict Outcome</button>
+              <div id="predictOutput" class="predict-result hidden"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: EXPLAINABILITY -->
+      <section class="tab-panel" id="tab-explainability">
+        <div class="empty-gate" id="explainEmptyGate">Train models first to inspect feature importance and SHAP explanations.</div>
+        <div id="explainContent" class="hidden">
+          <div class="panel-card">
+            <div class="card-header-row">
+              <h3>Model Explainability &amp; SHAP</h3>
+              <div class="inline-controls">
+                <select id="explainModelSelect" class="select-input compact"></select>
+                <button id="runExplainBtn" class="btn btn-primary">Compute Feature Importance &amp; SHAP</button>
+              </div>
+            </div>
+            <div id="explainErrorMsg" class="inline-feedback hidden"></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="panel-card">
+              <h3>Native Feature Importance</h3>
+              <div id="fiChart" class="chart-box"></div>
+              <div class="table-wrap" id="fiTableWrap"></div>
+            </div>
+
+            <div class="panel-card">
+              <h3>SHAP Summary (Mean |SHAP Value|)</h3>
+              <div id="shapChart" class="chart-box"></div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-header-row">
+              <h3>Explain a Single Test Prediction</h3>
+              <div class="inline-controls">
+                <label class="field-label inline" for="explainRowIdx">Row Index:</label>
+                <input type="number" id="explainRowIdx" class="select-input compact" min="0" value="0" />
+                <button id="explainSingleBtn" class="btn btn-secondary">Explain Row</button>
+              </div>
+            </div>
+            <div class="table-wrap" id="singleExplainTableWrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 7: AI INSIGHTS -->
+      <section class="tab-panel" id="tab-insights">
+        <div class="empty-gate" id="insightsEmptyGate">Upload a dataset to generate automated insights.</div>
+        <div id="insightsContent" class="hidden">
+          <div class="panel-card">
+            <h3>Dataset Insights</h3>
+            <ul id="insightDatasetList" class="bullet-list"></ul>
+          </div>
+          <div class="panel-card">
+            <h3>Model Performance Insights</h3>
+            <ul id="insightModelList" class="bullet-list"></ul>
+          </div>
+          <div class="panel-card">
+            <h3>Business Risks &amp; Opportunities</h3>
+            <ul id="insightRiskList" class="bullet-list"></ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 8: CHAT WITH DATA -->
+      <section class="tab-panel" id="tab-chat">
+        <div class="empty-gate" id="chatEmptyGate">Upload a dataset to chat with your data.</div>
+        <div id="chatContent" class="hidden">
+          <div class="panel-card chat-shell">
+            <div class="chat-suggestions" id="chatSuggestions">
+              <button class="chip" data-q="How many rows are there?">How many rows are there?</button>
+              <button class="chip" data-q="What are the columns">List columns</button>
+              <button class="chip" data-q="How many missing values are there?">Missing values?</button>
+              <button class="chip" data-q="What is the strongest correlation?">Strongest correlation?</button>
+            </div>
+            <div id="chatMessages" class="chat-messages"></div>
+            <form id="chatForm" class="chat-input-row">
+              <input type="text" id="chatInput" class="text-input" placeholder="Ask about averages, missing values, correlations, modes..." required />
+              <button type="submit" class="btn btn-primary">Send</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 9: REPORTS -->
+      <section class="tab-panel" id="tab-reports">
+        <div class="empty-gate" id="reportsEmptyGate">Upload a dataset first to generate CSV and PDF exports.</div>
+        <div id="reportsContent" class="hidden">
+          <div class="reports-grid">
+            <div class="panel-card">
+              <h3>Cleaned Dataset (CSV)</h3>
+              <p class="muted">Export the active dataset as a clean CSV file.</p>
+              <button id="dlCleanedBtn" class="btn btn-secondary">Download Cleaned CSV</button>
+            </div>
+            <div class="panel-card">
+              <h3>Model Comparison (CSV)</h3>
+              <p class="muted">Export evaluation metrics across all trained algorithms.</p>
+              <button id="dlResultsBtn" class="btn btn-secondary">Download Model Results CSV</button>
+            </div>
+            <div class="panel-card">
+              <h3>Executive PDF Report</h3>
+              <p class="muted">Download the multi-section fpdf2 report with insights and best-model recommendations.</p>
+              <button id="dlPdfBtn" class="btn btn-primary">Generate &amp; Download PDF</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 10: HISTORY -->
+      <section class="tab-panel" id="tab-history">
+        <div class="panel-card">
+          <div class="card-header-row">
+            <h3>Run &amp; Dataset History</h3>
+            <button id="refreshHistoryBtn" class="btn btn-secondary btn-sm">Refresh History</button>
+          </div>
+          <p class="muted small">Shows server SQLite logs (persisted on warm instances in /tmp on Vercel) alongside browser session history.</p>
+        </div>
+
+        <div class="panel-card">
+          <h3>Uploaded Datasets</h3>
+          <div class="table-wrap" id="historyDatasetsWrap"></div>
+        </div>
+
+        <div class="panel-card">
+          <div class="card-header-row">
+            <h3>Model Training Runs</h3>
+            <select id="historyDatasetSelect" class="select-input compact"></select>
+          </div>
+          <div class="table-wrap" id="historyModelsWrap"></div>
+        </div>
+
+        <div class="panel-card">
+          <h3>Action Log</h3>
+          <div class="table-wrap" id="historyLogWrap"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

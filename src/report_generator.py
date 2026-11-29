@@ -14,9 +14,14 @@ import pandas as pd
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 
-from src.utils import get_logger, ensure_dir
+from src.utils import get_logger, ensure_dir, get_writable_path
 
 LOGGER = get_logger(__name__)
+
+
+def _latin1_safe(text) -> str:
+    """Convert text cleanly for FPDF built-in Latin-1 fonts."""
+    return str(text).encode("latin-1", "replace").decode("latin-1")
 
 
 class PDFReport(FPDF):
@@ -52,8 +57,9 @@ def _add_bullet_list(pdf: PDFReport, items: list) -> None:
     pdf.set_font("Helvetica", "", 10)
     pdf.set_text_color(40, 40, 40)
     for item in items:
-        safe_text = item.encode("latin-1", "replace").decode("latin-1")
-        pdf.multi_cell(0, 6, f"-  {safe_text}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        pdf.multi_cell(
+            0, 6, f"-  {_latin1_safe(item)}", new_x=XPos.LMARGIN, new_y=YPos.NEXT
+        )
     pdf.ln(1)
 
 
@@ -63,7 +69,7 @@ def generate_pdf_report(
     results_df: pd.DataFrame,
     best_model_name: str,
     task_type: str,
-    output_path: str = "reports/analytics_report.pdf",
+    output_path: str = None,
 ) -> str:
     """
     Build a complete PDF report covering dataset overview, AI insights,
@@ -80,7 +86,8 @@ def generate_pdf_report(
     Returns:
         Path to the saved PDF file.
     """
-    ensure_dir(os.path.dirname(output_path))
+    target_path = output_path or get_writable_path("reports", "analytics_report.pdf")
+    ensure_dir(os.path.dirname(target_path))
 
     pdf = PDFReport()
     pdf.add_page()
@@ -97,7 +104,7 @@ def generate_pdf_report(
     pdf.cell(0, 6, f"Columns: {dataset_info.get('n_columns')}", ln=True)
     pdf.cell(0, 6, f"Numeric columns: {len(dataset_info.get('numeric_columns', []))}", ln=True)
     pdf.cell(0, 6, f"Categorical columns: {len(dataset_info.get('categorical_columns', []))}", ln=True)
-    pdf.cell(0, 6, f"Memory usage: {dataset_info.get('memory_usage')}", ln=True)
+    pdf.cell(0, 6, _latin1_safe(f"Memory usage: {dataset_info.get('memory_usage')}"), ln=True)
 
     # --- Dataset Insights ---
     _add_section_title(pdf, "2. AI-Generated Dataset Insights")
@@ -110,15 +117,15 @@ def generate_pdf_report(
         col_width = 190 / (len(results_df.columns) + 1)
         pdf.cell(col_width, 7, "Model", border=1)
         for col in results_df.columns:
-            pdf.cell(col_width, 7, str(col), border=1)
+            pdf.cell(col_width, 7, _latin1_safe(col)[:16], border=1)
         pdf.ln()
 
         pdf.set_font("Helvetica", "", 9)
         for model_name, row in results_df.iterrows():
             label = model_name if model_name != best_model_name else f"* {model_name}"
-            pdf.cell(col_width, 7, label[:22], border=1)
+            pdf.cell(col_width, 7, _latin1_safe(label)[:22], border=1)
             for val in row:
-                pdf.cell(col_width, 7, str(val), border=1)
+                pdf.cell(col_width, 7, _latin1_safe(val)[:14], border=1)
             pdf.ln()
         pdf.ln(2)
         pdf.set_font("Helvetica", "I", 8)
@@ -130,7 +137,13 @@ def generate_pdf_report(
     # --- Best Model & Recommendations ---
     _add_section_title(pdf, "4. Best Model & Recommendations")
     pdf.set_font("Helvetica", "", 10)
-    pdf.multi_cell(0, 6, f"Recommended model: {best_model_name} ({task_type})", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.multi_cell(
+        0,
+        6,
+        _latin1_safe(f"Recommended model: {best_model_name} ({task_type})"),
+        new_x=XPos.LMARGIN,
+        new_y=YPos.NEXT,
+    )
     pdf.ln(1)
     _add_bullet_list(pdf, insights.get("model_insights", []))
 
@@ -143,22 +156,26 @@ def generate_pdf_report(
         pdf.set_font("Helvetica", "", 10)
         pdf.cell(0, 6, "No significant risks detected.", ln=True)
 
-    pdf.output(output_path)
-    LOGGER.info(f"PDF report saved to {output_path}")
-    return output_path
+    pdf.output(target_path)
+    LOGGER.info(f"PDF report saved to {target_path}")
+    return target_path
 
 
-def export_cleaned_dataset(df: pd.DataFrame, output_path: str = "data/processed/cleaned_dataset.csv") -> str:
+def export_cleaned_dataset(df: pd.DataFrame, output_path: str = None) -> str:
     """Export the cleaned/processed dataset to a CSV file."""
-    ensure_dir(os.path.dirname(output_path))
-    df.to_csv(output_path, index=False)
-    LOGGER.info(f"Cleaned dataset exported to {output_path}")
-    return output_path
+    target_path = output_path or get_writable_path(
+        "data", "processed", "cleaned_dataset.csv"
+    )
+    ensure_dir(os.path.dirname(target_path))
+    df.to_csv(target_path, index=False)
+    LOGGER.info(f"Cleaned dataset exported to {target_path}")
+    return target_path
 
 
-def export_model_results(results_df: pd.DataFrame, output_path: str = "reports/model_results.csv") -> str:
+def export_model_results(results_df: pd.DataFrame, output_path: str = None) -> str:
     """Export the model comparison table to a CSV file."""
-    ensure_dir(os.path.dirname(output_path))
-    results_df.to_csv(output_path)
-    LOGGER.info(f"Model results exported to {output_path}")
-    return output_path
+    target_path = output_path or get_writable_path("reports", "model_results.csv")
+    ensure_dir(os.path.dirname(target_path))
+    results_df.to_csv(target_path)
+    LOGGER.info(f"Model results exported to {target_path}")
+    return target_path

@@ -1,552 +1,735 @@
 """
 app.py
 ------
-Main Streamlit application for the Enterprise Predictive Analytics
-Platform. Ties together data loading, validation, preprocessing, EDA,
-model training, evaluation, explainability, AI insights, a chat
-interface, report generation, and history — across 10 tabs.
+FastAPI entrypoint and interactive web application wrapper for the
+Enterprise Predictive Analytics Platform, optimized for Vercel Python
+Functions (Fluid Compute) while preserving all modular `src/` capabilities.
 """
 
+import io
+import json
 import os
 import sys
+from pathlib import Path
+from typing import Any, Dict, Optional
 
-import streamlit as st
-import pandas as pd
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 
-from src import data_loader, data_validator, preprocessing, eda
-from src import model_trainer, evaluation, explainability, insights
-from src import chatbot, report_generator, database
-from src.utils import get_logger
+from src.sample_data import list_sample_datasets, load_sample_dataframe
+from src.session_store import (
+    SessionNotFoundError,
+    create_session,
+    load_session,
+    save_session,
+)
+from src.utils import get_logger, get_writable_path, sanitize_for_json
 
 LOGGER = get_logger(__name__)
+ASSETS_DIR = BASE_DIR / "assets"
+MAX_UPLOAD_BYTES = 4 * 1024 * 1024  # Stay comfortably under Vercel's 4.5 MB payload cap
 
-# ---------------------------------------------------------------------------
-# Page configuration
-# ---------------------------------------------------------------------------
-st.set_page_config(
-    page_title="Enterprise Predictive Analytics Platform",
-    page_icon="📊",
-    layout="wide",
-    initial_sidebar_state="expanded",
+app = FastAPI(
+    title="Enterprise Predictive Analytics Platform",
+    description="FastAPI + Interactive ML Analytics Dashboard deployed on Vercel",
+    version="1.0.0",
 )
 
-database.init_db()
+if ASSETS_DIR.exists():
+    app.mount("/assets", StaticFiles(directory=str(ASSETS_DIR)), name="assets")
+
 
 # ---------------------------------------------------------------------------
-# Session state initialization
+# Request schemas
 # ---------------------------------------------------------------------------
-defaults = {
-    "df": None,
-    "file_name": None,
-    "dataset_id": None,
-    "target_column": None,
-    "preprocessor": None,
-    "X_train": None,
-    "X_test": None,
-    "y_train": None,
-    "y_test": None,
-    "task_type": None,
-    "fitted_models": None,
-    "results_df": None,
-    "best_model_name": None,
-    "chat_history": [],
-}
-for key, value in defaults.items():
-    if key not in st.session_state:
-        st.session_state[key] = value
+class SampleLoadRequest(BaseModel):
+    sample_id: str
+
+
+class TargetValidateRequest(BaseModel):
+    target_column: str
+
+
+class TrainRequest(BaseModel):
+    target_column: str
+    test_size: float = Field(default=0.2, ge=0.1, le=0.4)
+
+
+class ConfusionMatrixRequest(BaseModel):
+    model_name: Optional[str] = None
+
+
+class ExplainRequest(BaseModel):
+    model_name: Optional[str] = None
+    compute_shap: bool = True
+    row_idx: Optional[int] = Field(default=None, ge=0)
+
+
+class PredictRequest(BaseModel):
+    model_name: Optional[str] = None
+    features: Dict[str, Any]
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=1000)
+
 
 # ---------------------------------------------------------------------------
-# Sidebar
+# Internal helpers
 # ---------------------------------------------------------------------------
-with st.sidebar:
-    st.title("📊 EPAP")
-    st.caption("Enterprise Predictive Analytics Platform")
-    st.markdown("---")
-    if st.session_state.df is not None:
-        st.success(f"Dataset loaded: **{st.session_state.file_name}**")
-        st.write(f"Rows: {st.session_state.df.shape[0]:,}")
-        st.write(f"Columns: {st.session_state.df.shape[1]}")
-        if st.session_state.task_type:
-            st.write(f"Task: **{st.session_state.task_type}**")
-        if st.session_state.best_model_name:
-            st.write(f"Best model: **{st.session_state.best_model_name}**")
+def _require_session(session_id: str) -> dict:
+    try:
+        return load_session(session_id)
+    except SessionNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"message": str(exc), "code": "session_not_found"},
+        ) from exc
+
+
+def _require_trained(session: dict) -> dict:
+    if not session.get("fitted_models") or session.get("results_df") is None:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "Models have not been trained for this session yet.",
+                "code": "models_not_trained",
+            },
+        )
+    return session
+
+
+def _figure_to_dict(fig) -> Optional[dict]:
+    if fig is None:
+        return None
+    return json.loads(fig.to_json())
+
+
+def _df_records(df, max_rows: Optional[int] = None) -> list:
+    if df is None or df.empty:
+        return []
+    subset = df.head(max_rows) if max_rows else df
+    return sanitize_for_json(subset.to_dict(orient="records"))
+
+
+def _build_validation_payload(df) -> dict:
+    from src import data_validator
+
+    validation = data_validator.run_full_validation(df)
+    dup_info = validation["duplicates"]
+    return sanitize_for_json(
+        {
+            "missing_values": _df_records(validation["missing_values"]),
+            "duplicates": {
+                "n_duplicates": dup_info["n_duplicates"],
+                "percent_duplicates": dup_info["percent_duplicates"],
+                "sample_rows": _df_records(dup_info["duplicate_rows"], max_rows=20),
+            },
+            "outliers": _df_records(validation["outliers"]),
+            "dtype_summary": _df_records(validation["dtype_summary"]),
+        }
+    )
+
+
+def _initialize_session(
+    df,
+    file_name: str,
+    sample_id: Optional[str] = None,
+    default_target: Optional[str] = None,
+) -> dict:
+    from src import data_loader, database
+
+    database.init_db()
+    raw_path = data_loader.save_raw_copy(df, file_name)
+    info = data_loader.get_dataset_info(df)
+    dataset_id = database.insert_dataset(file_name, info["n_rows"], info["n_columns"])
+
+    suggested_target = (
+        default_target
+        if default_target in df.columns
+        else (df.columns[-1] if len(df.columns) > 0 else None)
+    )
+
+    session_state = {
+        "df": df,
+        "file_name": file_name,
+        "sample_id": sample_id,
+        "dataset_id": dataset_id,
+        "target_column": None,
+        "test_size": 0.2,
+        "preprocessor": None,
+        "X_train": None,
+        "X_test": None,
+        "y_train": None,
+        "y_test": None,
+        "task_type": None,
+        "fitted_models": None,
+        "results_df": None,
+        "best_model_name": None,
+        "insights": None,
+        "chat_history": [],
+    }
+    session_id = create_session(session_state)
+
+    return sanitize_for_json(
+        {
+            "session_id": session_id,
+            "dataset_id": dataset_id,
+            "file_name": file_name,
+            "sample_id": sample_id,
+            "raw_copy_path": raw_path,
+            "suggested_target": suggested_target,
+            "info": info,
+            "preview_rows": _df_records(df, max_rows=25),
+            "validation": _build_validation_payload(df),
+        }
+    )
+
+
+def _compute_insights(session: dict) -> dict:
+    from src import insights
+
+    df = session["df"]
+    if session.get("results_df") is not None:
+        full_insights = insights.generate_full_report_insights(
+            df,
+            session["target_column"],
+            session["task_type"],
+            session["results_df"],
+            session["best_model_name"],
+        )
     else:
-        st.info("Upload a dataset to get started.")
-    st.markdown("---")
-    st.caption("Built with Streamlit, Scikit-learn, XGBoost, LightGBM, CatBoost & SHAP")
+        full_insights = {
+            "dataset_insights": insights.generate_dataset_insights(df),
+            "model_insights": [
+                "Train models in the Model Training tab to see model insights."
+            ],
+            "risk_opportunity_insights": [],
+        }
+    session["insights"] = full_insights
+    return sanitize_for_json(full_insights)
+
 
 # ---------------------------------------------------------------------------
-# Tabs
+# Routes: Frontend & Health
 # ---------------------------------------------------------------------------
-tab_names = [
-    "1. Upload Dataset",
-    "2. Data Validation",
-    "3. EDA",
-    "4. Model Training",
-    "5. Evaluation",
-    "6. Explainability",
-    "7. AI Insights",
-    "8. Chat with Data",
-    "9. Reports",
-    "10. History",
-]
-tabs = st.tabs(tab_names)
+@app.get("/", include_in_schema=False)
+def serve_home():
+    index_path = ASSETS_DIR / "index.html"
+    if not index_path.exists():
+        return {"message": "Enterprise Predictive Analytics Platform API is running."}
+    return FileResponse(str(index_path))
 
-# ===========================================================================
-# TAB 1: UPLOAD DATASET
-# ===========================================================================
-with tabs[0]:
-    st.header("📁 Upload Dataset")
-    st.write("Upload a CSV or Excel file to begin your analysis.")
 
-    uploaded_file = st.file_uploader("Choose a file", type=["csv", "xlsx", "xls"])
+@app.get("/api/health")
+def health_check():
+    return {
+        "status": "ok",
+        "service": "Enterprise Predictive Analytics Platform",
+        "python_version": sys.version.split()[0],
+        "vercel": bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV")),
+    }
 
-    if uploaded_file is not None:
-        try:
-            df = data_loader.load_dataset(uploaded_file)
-            st.session_state.df = df
-            st.session_state.file_name = uploaded_file.name
 
-            raw_path = data_loader.save_raw_copy(df, uploaded_file.name)
-            info = data_loader.get_dataset_info(df)
+@app.get("/api/samples")
+def get_samples():
+    return {"samples": list_sample_datasets()}
 
-            dataset_id = database.insert_dataset(
-                uploaded_file.name, info["n_rows"], info["n_columns"]
-            )
-            st.session_state.dataset_id = dataset_id
 
-            st.success(f"Dataset loaded successfully! Saved a raw copy to `{raw_path}`.")
+# ---------------------------------------------------------------------------
+# Routes: Dataset Ingestion & Validation
+# ---------------------------------------------------------------------------
+@app.post("/api/sessions/sample")
+def load_sample_session(payload: SampleLoadRequest):
+    try:
+        df, meta = load_sample_dataframe(payload.sample_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Rows", f"{info['n_rows']:,}")
-            col2.metric("Columns", info["n_columns"])
-            col3.metric("Memory Usage", info["memory_usage"])
+    return _initialize_session(
+        df,
+        file_name=meta["file_name"],
+        sample_id=meta["id"],
+        default_target=meta["default_target"],
+    )
 
-            st.subheader("Dataset Preview")
-            st.dataframe(df.head(20), use_container_width=True)
 
-            st.subheader("Column Data Types")
-            dtype_df = pd.DataFrame(
-                {"Column": info["columns"], "Data Type": [info["dtypes"][c] for c in info["columns"]]}
-            )
-            st.dataframe(dtype_df, use_container_width=True)
+@app.post("/api/sessions/upload")
+async def upload_dataset(file: UploadFile = File(...)):
+    from src import data_loader
 
-        except data_loader.DataLoaderError as e:
-            st.error(str(e))
-    elif st.session_state.df is not None:
-        st.info("Using previously uploaded dataset. Upload a new file to replace it.")
-        st.dataframe(st.session_state.df.head(20), use_container_width=True)
-
-# ===========================================================================
-# TAB 2: DATA VALIDATION
-# ===========================================================================
-with tabs[1]:
-    st.header("🔍 Data Validation")
-
-    if st.session_state.df is None:
-        st.warning("Please upload a dataset first in the 'Upload Dataset' tab.")
-    else:
-        df = st.session_state.df
-        validation = data_validator.run_full_validation(df)
-
-        st.subheader("Missing Values")
-        st.dataframe(validation["missing_values"], use_container_width=True)
-
-        st.subheader("Duplicate Rows")
-        dup_info = validation["duplicates"]
-        col1, col2 = st.columns(2)
-        col1.metric("Duplicate Rows", dup_info["n_duplicates"])
-        col2.metric("Percent Duplicates", f"{dup_info['percent_duplicates']}%")
-        if dup_info["n_duplicates"] > 0:
-            with st.expander("View duplicate rows"):
-                st.dataframe(dup_info["duplicate_rows"], use_container_width=True)
-
-        st.subheader("Outlier Detection (IQR Method)")
-        st.dataframe(validation["outliers"], use_container_width=True)
-
-        st.subheader("Data Type & Cardinality Summary")
-        st.dataframe(validation["dtype_summary"], use_container_width=True)
-
-        st.subheader("🎯 Target Column Selection")
-        target_column = st.selectbox(
-            "Select the target column for modeling",
-            options=df.columns.tolist(),
-            index=len(df.columns) - 1,
-            key="target_select",
+    file_name = os.path.basename(file.filename or "dataset.csv")
+    content = await file.read()
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="File exceeds 4 MB serverless request limit. Please upload a smaller CSV/Excel file.",
         )
 
-        if st.button("Validate Target Column"):
-            result = data_validator.validate_target_column(df, target_column)
-            if result["valid"]:
-                st.success(result["message"])
-                st.session_state.target_column = target_column
-            else:
-                st.error(result["message"])
+    try:
+        df = data_loader.load_dataset(io.BytesIO(content), file_name=file_name)
+    except data_loader.DataLoaderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-# ===========================================================================
-# TAB 3: EDA
-# ===========================================================================
-with tabs[2]:
-    st.header("📈 Exploratory Data Analysis")
+    return _initialize_session(df, file_name=file_name)
 
-    if st.session_state.df is None:
-        st.warning("Please upload a dataset first in the 'Upload Dataset' tab.")
-    else:
-        df = st.session_state.df
 
-        st.subheader("Summary Statistics")
-        st.dataframe(eda.get_summary_statistics(df), use_container_width=True)
+@app.get("/api/sessions/{session_id}/validation")
+def get_validation(session_id: str):
+    session = _require_session(session_id)
+    return _build_validation_payload(session["df"])
 
-        st.subheader("Correlation Heatmap")
-        corr_fig = eda.get_correlation_heatmap(df)
-        if corr_fig:
-            st.plotly_chart(corr_fig, use_container_width=True)
-        else:
-            st.info("Need at least 2 numeric columns to show a correlation heatmap.")
 
-        numeric_cols = df.select_dtypes(include="number").columns.tolist()
-        categorical_cols = df.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
+@app.post("/api/sessions/{session_id}/validate-target")
+def validate_target(session_id: str, payload: TargetValidateRequest):
+    from src import data_validator
 
-        if numeric_cols:
-            st.subheader("Distribution Chart")
-            dist_col = st.selectbox("Select numeric column", numeric_cols, key="dist_col")
-            st.plotly_chart(eda.get_distribution_chart(df, dist_col), use_container_width=True)
+    session = _require_session(session_id)
+    result = data_validator.validate_target_column(session["df"], payload.target_column)
+    if result["valid"]:
+        session["target_column"] = payload.target_column
+        save_session(session_id, session)
+    return sanitize_for_json(result)
 
-            st.subheader("Boxplot")
-            box_col = st.selectbox("Select numeric column for boxplot", numeric_cols, key="box_col")
-            group_col = st.selectbox(
-                "Group by (optional)", ["None"] + categorical_cols, key="group_col"
-            )
-            group_by = None if group_col == "None" else group_col
-            st.plotly_chart(eda.get_boxplot(df, box_col, group_by), use_container_width=True)
 
-        if categorical_cols:
-            st.subheader("Value Counts")
-            cat_col = st.selectbox("Select categorical column", categorical_cols, key="cat_col")
-            st.plotly_chart(eda.get_value_counts_chart(df, cat_col), use_container_width=True)
+# ---------------------------------------------------------------------------
+# Routes: Exploratory Data Analysis (EDA)
+# ---------------------------------------------------------------------------
+@app.get("/api/sessions/{session_id}/eda")
+def run_eda(
+    session_id: str,
+    dist_col: Optional[str] = Query(default=None),
+    box_col: Optional[str] = Query(default=None),
+    group_by: Optional[str] = Query(default=None),
+    cat_col: Optional[str] = Query(default=None),
+):
+    from src import eda
 
-        st.subheader("🧠 Top Auto-Generated Insights")
-        for insight in eda.generate_top_insights(df):
-            st.markdown(f"- {insight}")
+    session = _require_session(session_id)
+    df = session["df"]
 
-# ===========================================================================
-# TAB 4: MODEL TRAINING
-# ===========================================================================
-with tabs[3]:
-    st.header("🤖 Model Training")
+    numeric_cols = df.select_dtypes(include="number").columns.tolist()
+    categorical_cols = df.select_dtypes(
+        include=["object", "category", "bool"]
+    ).columns.tolist()
 
-    if st.session_state.df is None:
-        st.warning("Please upload a dataset first in the 'Upload Dataset' tab.")
-    elif not st.session_state.target_column:
-        st.warning("Please select and validate a target column in the 'Data Validation' tab.")
-    else:
-        df = st.session_state.df
-        target_column = st.session_state.target_column
-        st.write(f"Target column: **{target_column}**")
+    selected_dist = dist_col if dist_col in numeric_cols else (numeric_cols[0] if numeric_cols else None)
+    selected_box = box_col if box_col in numeric_cols else (numeric_cols[0] if numeric_cols else None)
+    selected_group = group_by if (group_by and group_by in categorical_cols) else None
+    selected_cat = cat_col if cat_col in categorical_cols else (categorical_cols[0] if categorical_cols else None)
 
-        test_size = st.slider("Test set size", 0.1, 0.4, 0.2, 0.05)
+    summary_df = eda.get_summary_statistics(df)
+    summary_rows = []
+    if not summary_df.empty:
+        summary_rows = sanitize_for_json(
+            summary_df.reset_index().rename(columns={"index": "column"}).to_dict(orient="records")
+        )
 
-        if st.button("🚀 Run Preprocessing & Train All Models", type="primary"):
-            with st.spinner("Preprocessing data..."):
-                preprocessor = preprocessing.Preprocessor()
-                X_train, X_test, y_train, y_test = preprocessor.fit_transform(
-                    df, target_column, test_size=test_size
-                )
-                st.session_state.preprocessor = preprocessor
-                st.session_state.X_train = X_train
-                st.session_state.X_test = X_test
-                st.session_state.y_train = y_train
-                st.session_state.y_test = y_test
-                st.session_state.task_type = preprocessor.task_type
-
-            st.success(f"Preprocessing complete. Detected task: **{preprocessor.task_type}**")
-
-            progress_bar = st.progress(0, text="Starting model training...")
-
-            def _update_progress(name, idx, total):
-                progress_bar.progress(idx / total, text=f"Trained {name} ({idx}/{total})")
-
-            with st.spinner("Training models..."):
-                fitted_models = model_trainer.train_all_models(
-                    X_train, y_train, preprocessor.task_type, progress_callback=_update_progress
-                )
-                st.session_state.fitted_models = fitted_models
-
-            results_df = evaluation.evaluate_all_models(
-                fitted_models, X_test, y_test, preprocessor.task_type
-            )
-            best_model_name = evaluation.get_best_model_name(results_df, preprocessor.task_type)
-
-            st.session_state.results_df = results_df
-            st.session_state.best_model_name = best_model_name
-
-            if st.session_state.dataset_id:
-                database.insert_model_results(
-                    st.session_state.dataset_id, results_df, preprocessor.task_type, best_model_name
-                )
-
-            st.success(f"✅ Training complete! Best model: **{best_model_name}**")
-            st.dataframe(results_df, use_container_width=True)
-
-        if st.session_state.fitted_models:
-            st.info(
-                f"{len(st.session_state.fitted_models)} models trained. "
-                "See the 'Evaluation' tab for full metrics."
-            )
-
-# ===========================================================================
-# TAB 5: EVALUATION
-# ===========================================================================
-with tabs[4]:
-    st.header("📊 Model Evaluation")
-
-    if st.session_state.results_df is None:
-        st.warning("Please train models first in the 'Model Training' tab.")
-    else:
-        results_df = st.session_state.results_df
-        best_model_name = st.session_state.best_model_name
-        task_type = st.session_state.task_type
-
-        st.subheader("Model Comparison Table")
-        st.dataframe(
-            results_df.style.highlight_max(
-                axis=0, subset=[c for c in results_df.columns if c not in ("MAE", "MSE", "RMSE")]
+    return sanitize_for_json(
+        {
+            "numeric_columns": numeric_cols,
+            "categorical_columns": categorical_cols,
+            "selected": {
+                "dist_col": selected_dist,
+                "box_col": selected_box,
+                "group_by": selected_group,
+                "cat_col": selected_cat,
+            },
+            "summary_statistics": summary_rows,
+            "correlation_heatmap": _figure_to_dict(eda.get_correlation_heatmap(df)),
+            "distribution_chart": (
+                _figure_to_dict(eda.get_distribution_chart(df, selected_dist))
+                if selected_dist
+                else None
             ),
-            use_container_width=True,
+            "boxplot_chart": (
+                _figure_to_dict(eda.get_boxplot(df, selected_box, selected_group))
+                if selected_box
+                else None
+            ),
+            "value_counts_chart": (
+                _figure_to_dict(eda.get_value_counts_chart(df, selected_cat))
+                if selected_cat
+                else None
+            ),
+            "top_insights": eda.generate_top_insights(df),
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Routes: Training, Evaluation & Single-Record Prediction
+# ---------------------------------------------------------------------------
+@app.post("/api/sessions/{session_id}/train")
+def train_models(session_id: str, payload: TrainRequest):
+    from src import data_validator, database, evaluation, model_trainer, preprocessing
+
+    session = _require_session(session_id)
+    df = session["df"]
+
+    target_check = data_validator.validate_target_column(df, payload.target_column)
+    if not target_check["valid"]:
+        raise HTTPException(status_code=400, detail=target_check["message"])
+
+    try:
+        preprocessor = preprocessing.Preprocessor()
+        X_train, X_test, y_train, y_test = preprocessor.fit_transform(
+            df, payload.target_column, test_size=payload.test_size
+        )
+        fitted_models = model_trainer.train_all_models(
+            X_train, y_train, preprocessor.task_type
+        )
+        results_df = evaluation.evaluate_all_models(
+            fitted_models, X_test, y_test, preprocessor.task_type
+        )
+        best_model_name = evaluation.get_best_model_name(
+            results_df, preprocessor.task_type
+        )
+    except Exception as exc:
+        LOGGER.exception("Model training failed")
+        raise HTTPException(status_code=400, detail=f"Training failed: {exc}") from exc
+
+    database.init_db()
+    if session.get("dataset_id"):
+        database.insert_model_results(
+            session["dataset_id"], results_df, preprocessor.task_type, best_model_name
         )
 
-        st.success(f"🏆 Best Model: **{best_model_name}**")
+    session.update(
+        {
+            "target_column": payload.target_column,
+            "test_size": payload.test_size,
+            "preprocessor": preprocessor,
+            "X_train": X_train,
+            "X_test": X_test,
+            "y_train": y_train,
+            "y_test": y_test,
+            "task_type": preprocessor.task_type,
+            "fitted_models": fitted_models,
+            "results_df": results_df,
+            "best_model_name": best_model_name,
+        }
+    )
+    insights_payload = _compute_insights(session)
+    save_session(session_id, session)
 
-        if task_type == "classification":
-            st.subheader("Confusion Matrix")
-            selected_model = st.selectbox(
-                "Select model for confusion matrix", list(st.session_state.fitted_models.keys()),
-                index=list(st.session_state.fitted_models.keys()).index(best_model_name),
-            )
-            model = st.session_state.fitted_models[selected_model]
-            cm_fig = evaluation.get_confusion_matrix_chart(
-                model, st.session_state.X_test, st.session_state.y_test
-            )
-            st.plotly_chart(cm_fig, use_container_width=True)
-
-        st.subheader("Metric Comparison Chart")
-        primary_metric = "F1 Score" if task_type == "classification" else "R2 Score"
-        if primary_metric in results_df.columns:
-            st.bar_chart(results_df[primary_metric])
-
-# ===========================================================================
-# TAB 6: EXPLAINABILITY
-# ===========================================================================
-with tabs[5]:
-    st.header("🔬 Explainable AI")
-
-    if st.session_state.fitted_models is None:
-        st.warning("Please train models first in the 'Model Training' tab.")
-    else:
-        model_names = list(st.session_state.fitted_models.keys())
-        selected_model_name = st.selectbox(
-            "Select a model to explain",
-            model_names,
-            index=model_names.index(st.session_state.best_model_name),
+    cm_fig = None
+    if preprocessor.task_type == "classification":
+        class_names = (
+            list(preprocessor.target_encoder.classes_)
+            if preprocessor.target_encoder is not None
+            else None
         )
-        model = st.session_state.fitted_models[selected_model_name]
-        feature_names = st.session_state.X_train.columns.tolist()
+        cm_fig = _figure_to_dict(
+            evaluation.get_confusion_matrix_chart(
+                fitted_models[best_model_name], X_test, y_test, class_names=class_names
+            )
+        )
 
-        st.subheader("Native Feature Importance")
-        importance_df = explainability.get_feature_importance(model, feature_names)
-        if not importance_df.empty:
-            st.dataframe(importance_df, use_container_width=True)
-            chart = explainability.get_feature_importance_chart(importance_df)
-            st.plotly_chart(chart, use_container_width=True)
+    results_records = sanitize_for_json(
+        results_df.reset_index().to_dict(orient="records")
+    )
+
+    # Feature schema for live single-row prediction form
+    feature_schema = []
+    for col in preprocessor.feature_columns:
+        if col in preprocessor.numeric_columns:
+            med = float(df[col].dropna().median()) if not df[col].dropna().empty else 0.0
+            feature_schema.append(
+                {"name": col, "type": "numeric", "default": round(med, 3)}
+            )
         else:
-            st.info("This model does not expose native feature importance.")
+            choices = df[col].dropna().astype(str).unique().tolist()[:30]
+            feature_schema.append(
+                {
+                    "name": col,
+                    "type": "categorical",
+                    "choices": choices,
+                    "default": choices[0] if choices else "",
+                }
+            )
 
-        st.subheader("SHAP Explanation")
-        sample_size = min(100, len(st.session_state.X_test))
-        if st.button("Compute SHAP Values (uses a sample for speed)"):
-            with st.spinner("Computing SHAP values..."):
-                X_sample = st.session_state.X_test.sample(
-                    sample_size, random_state=42
-                ) if len(st.session_state.X_test) > sample_size else st.session_state.X_test
-                try:
-                    shap_values = explainability.compute_shap_values(model, X_sample)
-                    shap_chart = explainability.get_shap_summary_chart(shap_values, X_sample)
-                    st.plotly_chart(shap_chart, use_container_width=True)
-                except Exception as e:
-                    st.error(f"SHAP computation failed for this model type: {e}")
+    return sanitize_for_json(
+        {
+            "task_type": preprocessor.task_type,
+            "best_model_name": best_model_name,
+            "model_names": list(fitted_models.keys()),
+            "train_rows": int(len(X_train)),
+            "test_rows": int(len(X_test)),
+            "feature_columns": preprocessor.feature_columns,
+            "feature_schema": feature_schema,
+            "results": results_records,
+            "confusion_matrix": cm_fig,
+            "insights": insights_payload,
+        }
+    )
 
-        st.subheader("Explain a Single Prediction")
-        row_idx = st.number_input(
-            "Test set row index to explain", min_value=0,
-            max_value=len(st.session_state.X_test) - 1, value=0,
+
+@app.post("/api/sessions/{session_id}/confusion-matrix")
+def get_confusion_matrix(session_id: str, payload: ConfusionMatrixRequest):
+    from src import evaluation
+
+    session = _require_trained(_require_session(session_id))
+    if session["task_type"] != "classification":
+        raise HTTPException(
+            status_code=400, detail="Confusion matrix is only available for classification."
         )
-        if st.button("Explain This Prediction"):
-            instance = st.session_state.X_test.iloc[[row_idx]]
+
+    model_name = payload.model_name or session["best_model_name"]
+    model = session["fitted_models"].get(model_name)
+    if model is None:
+        raise HTTPException(status_code=404, detail=f"Model '{model_name}' not found.")
+
+    preprocessor = session["preprocessor"]
+    class_names = (
+        list(preprocessor.target_encoder.classes_)
+        if preprocessor.target_encoder is not None
+        else None
+    )
+    fig = evaluation.get_confusion_matrix_chart(
+        model, session["X_test"], session["y_test"], class_names=class_names
+    )
+    return sanitize_for_json({"model_name": model_name, "chart": _figure_to_dict(fig)})
+
+
+@app.post("/api/sessions/{session_id}/predict")
+def predict_single(session_id: str, payload: PredictRequest):
+    import pandas as pd
+
+    session = _require_trained(_require_session(session_id))
+    preprocessor = session["preprocessor"]
+    model_name = payload.model_name or session["best_model_name"]
+    model = session["fitted_models"].get(model_name)
+    if model is None:
+        raise HTTPException(status_code=404, detail=f"Model '{model_name}' not found.")
+
+    row_data = {}
+    for col in preprocessor.feature_columns:
+        val = payload.features.get(col)
+        if col in preprocessor.numeric_columns:
             try:
-                explanation_df = explainability.explain_single_prediction(
-                    model, instance, feature_names
-                )
-                st.dataframe(explanation_df, use_container_width=True)
-            except Exception as e:
-                st.error(f"Could not generate explanation: {e}")
+                row_data[col] = float(val) if val not in (None, "") else 0.0
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Invalid numeric value for '{col}'."
+                ) from exc
+        else:
+            row_data[col] = str(val) if val not in (None, "") else "missing"
 
-# ===========================================================================
-# TAB 7: AI INSIGHTS
-# ===========================================================================
-with tabs[6]:
-    st.header("🧠 AI Insights")
+    X_new = preprocessor.transform_new(pd.DataFrame([row_data]))
+    raw_pred = model.predict(X_new)
+    decoded_pred = preprocessor.decode_target(raw_pred)
+    prediction_val = decoded_pred[0]
 
-    if st.session_state.df is None:
-        st.warning("Please upload a dataset first in the 'Upload Dataset' tab.")
-    else:
-        df = st.session_state.df
+    probabilities = None
+    if session["task_type"] == "classification" and hasattr(model, "predict_proba"):
+        probs = model.predict_proba(X_new)[0]
+        if preprocessor.target_encoder is not None:
+            labels = list(preprocessor.target_encoder.classes_)
+        elif hasattr(model, "classes_"):
+            labels = [str(c) for c in model.classes_]
+        else:
+            labels = [str(i) for i in range(len(probs))]
+        probabilities = [
+            {"label": str(lbl), "probability": round(float(p), 4)}
+            for lbl, p in zip(labels, probs)
+        ]
 
-        if st.session_state.results_df is not None:
-            full_insights = insights.generate_full_report_insights(
-                df,
-                st.session_state.target_column,
-                st.session_state.task_type,
-                st.session_state.results_df,
-                st.session_state.best_model_name,
+    return sanitize_for_json(
+        {
+            "model_name": model_name,
+            "task_type": session["task_type"],
+            "prediction": prediction_val,
+            "probabilities": probabilities,
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Routes: Explainability, Insights & Chat
+# ---------------------------------------------------------------------------
+@app.post("/api/sessions/{session_id}/explain")
+def explain_model(session_id: str, payload: ExplainRequest):
+    from src import explainability
+
+    session = _require_trained(_require_session(session_id))
+    model_name = payload.model_name or session["best_model_name"]
+    model = session["fitted_models"].get(model_name)
+    if model is None:
+        raise HTTPException(status_code=404, detail=f"Model '{model_name}' not found.")
+
+    X_train = session["X_train"]
+    X_test = session["X_test"]
+    feature_names = X_train.columns.tolist()
+
+    importance_df = explainability.get_feature_importance(model, feature_names)
+    importance_chart = (
+        _figure_to_dict(explainability.get_feature_importance_chart(importance_df))
+        if not importance_df.empty
+        else None
+    )
+
+    shap_chart = None
+    shap_error = None
+    if payload.compute_shap:
+        try:
+            sample_size = min(100, len(X_test))
+            X_sample = (
+                X_test.sample(sample_size, random_state=42)
+                if len(X_test) > sample_size
+                else X_test
             )
-        else:
-            full_insights = {
-                "dataset_insights": insights.generate_dataset_insights(df),
-                "model_insights": ["Train models in the 'Model Training' tab to see model insights."],
-                "risk_opportunity_insights": [],
-            }
+            shap_values = explainability.compute_shap_values(model, X_sample)
+            shap_chart = _figure_to_dict(
+                explainability.get_shap_summary_chart(shap_values, X_sample)
+            )
+        except Exception as exc:
+            shap_error = f"SHAP computation failed for this model type: {exc}"
 
-        st.subheader("📊 Dataset Insights")
-        for item in full_insights["dataset_insights"]:
-            st.markdown(f"- {item}")
+    single_explanation = None
+    single_error = None
+    if payload.row_idx is not None:
+        if payload.row_idx >= len(X_test):
+            raise HTTPException(
+                status_code=400,
+                detail=f"row_idx must be between 0 and {len(X_test) - 1}.",
+            )
+        try:
+            instance = X_test.iloc[[payload.row_idx]]
+            exp_df = explainability.explain_single_prediction(
+                model, instance, feature_names
+            )
+            single_explanation = _df_records(exp_df)
+        except Exception as exc:
+            single_error = f"Could not generate explanation: {exc}"
 
-        st.subheader("🤖 Model Insights")
-        for item in full_insights["model_insights"]:
-            st.markdown(f"- {item}")
+    return sanitize_for_json(
+        {
+            "model_name": model_name,
+            "test_set_length": int(len(X_test)),
+            "feature_importance": _df_records(importance_df),
+            "feature_importance_chart": importance_chart,
+            "shap_summary_chart": shap_chart,
+            "shap_error": shap_error,
+            "single_explanation": single_explanation,
+            "single_error": single_error,
+        }
+    )
 
-        st.subheader("⚠️ Risks & Opportunities")
-        if full_insights["risk_opportunity_insights"]:
-            for item in full_insights["risk_opportunity_insights"]:
-                st.markdown(f"- {item}")
-        else:
-            st.info("Select a target column and train models to see risk/opportunity insights.")
 
-        st.session_state["_last_insights"] = full_insights
+@app.get("/api/sessions/{session_id}/insights")
+def get_insights(session_id: str):
+    session = _require_session(session_id)
+    result = _compute_insights(session)
+    save_session(session_id, session)
+    return result
 
-# ===========================================================================
-# TAB 8: CHAT WITH DATA
-# ===========================================================================
-with tabs[7]:
-    st.header("💬 Chat with Your Data")
 
-    if st.session_state.df is None:
-        st.warning("Please upload a dataset first in the 'Upload Dataset' tab.")
-    else:
-        df = st.session_state.df
-        bot = chatbot.DataChatbot(df)
+@app.post("/api/sessions/{session_id}/chat")
+def chat_with_data(session_id: str, payload: ChatRequest):
+    from src import chatbot
 
-        for role, message in st.session_state.chat_history:
-            with st.chat_message(role):
-                st.markdown(message)
+    session = _require_session(session_id)
+    bot = chatbot.DataChatbot(session["df"])
+    answer = bot.answer(payload.question)
+    history = session.setdefault("chat_history", [])
+    history.append({"role": "user", "content": payload.question})
+    history.append({"role": "assistant", "content": answer})
+    save_session(session_id, session)
+    return sanitize_for_json({"answer": answer, "chat_history": history})
 
-        user_question = st.chat_input("Ask a question about your dataset...")
-        if user_question:
-            st.session_state.chat_history.append(("user", user_question))
-            answer = bot.answer(user_question)
-            st.session_state.chat_history.append(("assistant", answer))
-            st.rerun()
 
-        st.caption(
-            "Try: 'How many missing values are there?', 'What is the average of [column]?', "
-            "'What is the most common value in [column]?'"
-        )
+# ---------------------------------------------------------------------------
+# Routes: Reports & Downloads
+# ---------------------------------------------------------------------------
+@app.get("/api/sessions/{session_id}/reports/cleaned-csv")
+def download_cleaned_csv(session_id: str):
+    from src import report_generator
 
-# ===========================================================================
-# TAB 9: REPORTS
-# ===========================================================================
-with tabs[8]:
-    st.header("📄 Reports & Downloads")
+    session = _require_session(session_id)
+    out_path = get_writable_path("data", "processed", f"{session_id}_cleaned_dataset.csv")
+    csv_path = report_generator.export_cleaned_dataset(session["df"], output_path=out_path)
+    with open(csv_path, "rb") as f:
+        data = f.read()
+    return Response(
+        content=data,
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="cleaned_dataset.csv"'},
+    )
 
-    if st.session_state.df is None:
-        st.warning("Please upload a dataset first in the 'Upload Dataset' tab.")
-    else:
-        df = st.session_state.df
 
-        st.subheader("Download Cleaned Dataset")
-        if st.session_state.X_train is not None:
-            cleaned_path = report_generator.export_cleaned_dataset(df)
-            with open(cleaned_path, "rb") as f:
-                st.download_button(
-                    "⬇️ Download Cleaned Dataset (CSV)", f, file_name="cleaned_dataset.csv"
-                )
-        else:
-            st.info("Run preprocessing in 'Model Training' tab first to export the cleaned dataset.")
+@app.get("/api/sessions/{session_id}/reports/model-results-csv")
+def download_model_results_csv(session_id: str):
+    from src import report_generator
 
-        st.subheader("Download Model Results")
-        if st.session_state.results_df is not None:
-            results_path = report_generator.export_model_results(st.session_state.results_df)
-            with open(results_path, "rb") as f:
-                st.download_button(
-                    "⬇️ Download Model Results (CSV)", f, file_name="model_results.csv"
-                )
-        else:
-            st.info("Train models first to export model results.")
+    session = _require_trained(_require_session(session_id))
+    out_path = get_writable_path("reports", f"{session_id}_model_results.csv")
+    csv_path = report_generator.export_model_results(
+        session["results_df"], output_path=out_path
+    )
+    with open(csv_path, "rb") as f:
+        data = f.read()
+    return Response(
+        content=data,
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="model_results.csv"'},
+    )
 
-        st.subheader("Download Full PDF Report")
-        if st.session_state.results_df is not None:
-            if st.button("📄 Generate PDF Report"):
-                with st.spinner("Generating PDF report..."):
-                    dataset_info = data_loader.get_dataset_info(df)
-                    full_insights = st.session_state.get("_last_insights") or insights.generate_full_report_insights(
-                        df,
-                        st.session_state.target_column,
-                        st.session_state.task_type,
-                        st.session_state.results_df,
-                        st.session_state.best_model_name,
-                    )
-                    pdf_path = report_generator.generate_pdf_report(
-                        dataset_info,
-                        full_insights,
-                        st.session_state.results_df,
-                        st.session_state.best_model_name,
-                        st.session_state.task_type,
-                    )
-                with open(pdf_path, "rb") as f:
-                    st.download_button(
-                        "⬇️ Download PDF Report", f, file_name="analytics_report.pdf"
-                    )
-        else:
-            st.info("Train models first to generate the full PDF report.")
 
-# ===========================================================================
-# TAB 10: HISTORY
-# ===========================================================================
-with tabs[9]:
-    st.header("🕒 History")
+@app.get("/api/sessions/{session_id}/reports/pdf")
+def download_pdf_report(session_id: str):
+    from src import data_loader, report_generator
 
-    st.subheader("Uploaded Datasets")
+    session = _require_trained(_require_session(session_id))
+    dataset_info = data_loader.get_dataset_info(session["df"])
+    full_insights = session.get("insights") or _compute_insights(session)
+    out_path = get_writable_path("reports", f"{session_id}_analytics_report.pdf")
+    pdf_path = report_generator.generate_pdf_report(
+        dataset_info,
+        full_insights,
+        session["results_df"],
+        session["best_model_name"],
+        session["task_type"],
+        output_path=out_path,
+    )
+    with open(pdf_path, "rb") as f:
+        data = f.read()
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="analytics_report.pdf"'},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Routes: History (SQLite)
+# ---------------------------------------------------------------------------
+@app.get("/api/history")
+def get_history(dataset_id: Optional[int] = Query(default=None)):
+    from src import database
+
+    database.init_db()
     datasets = database.get_all_datasets()
-    if datasets:
-        st.dataframe(pd.DataFrame(datasets), use_container_width=True)
-    else:
-        st.info("No datasets uploaded yet.")
-
-    st.subheader("Model Training History")
-    if datasets:
-        dataset_options = {f"{d['file_name']} (id={d['id']})": d["id"] for d in datasets}
-        selected_label = st.selectbox("Select a dataset", list(dataset_options.keys()))
-        selected_id = dataset_options[selected_label]
-        model_history = database.get_model_results_for_dataset(selected_id)
-        if model_history:
-            st.dataframe(pd.DataFrame(model_history), use_container_width=True)
-        else:
-            st.info("No model results recorded for this dataset yet.")
-
-    st.subheader("Full Action Log")
-    history_log = database.get_full_history()
-    if history_log:
-        st.dataframe(pd.DataFrame(history_log), use_container_width=True)
-    else:
-        st.info("No history recorded yet.")
+    selected_id = dataset_id
+    if selected_id is None and datasets:
+        selected_id = datasets[0]["id"]
+    model_results = (
+        database.get_model_results_for_dataset(selected_id)
+        if selected_id is not None
+        else []
+    )
+    action_log = database.get_full_history()
+    return sanitize_for_json(
+        {
+            "datasets": datasets,
+            "selected_dataset_id": selected_id,
+            "model_results": model_results,
+            "history": action_log,
+        }
+    )

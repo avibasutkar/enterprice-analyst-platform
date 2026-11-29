@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "app.py": {
+      "maxDuration": 300,
+      "excludeFiles": "{tests/**,notebooks/**,catboost_info/**,streamlit_app.py,requirements-streamlit.txt,README.md,data/**,models/**,reports/**}"
+    }
+  }
+}

@@ -21,7 +21,8 @@ models/*
 !models/.gitkeep
 reports/*
 !reports/.gitkeep
-database/*.db
+database/
+sessions/
 
 # OS files
 .DS_Store

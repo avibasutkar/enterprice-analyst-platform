@@ -119,8 +119,20 @@ pip install -r requirements.txt
 
 ## ▶️ How to Run
 
+### FastAPI + Web Dashboard (Vercel-ready)
+
 ```bash
-streamlit run app.py
+pip install -r requirements.txt
+uvicorn app:app --reload
+```
+
+Then open `http://localhost:8000` (or `http://localhost:8000/docs` for Swagger API docs).
+
+### Streamlit Dashboard (Original UI)
+
+```bash
+pip install -r requirements-streamlit.txt
+streamlit run streamlit_app.py
 ```
 
 Then open the URL shown in the terminal (typically `http://localhost:8501`) in your browser.

@@ -109,7 +109,15 @@ class Preprocessor:
             X[self.numeric_columns] = self.scaler.fit_transform(X[self.numeric_columns])
 
         # --- Train/test split ---
-        stratify = y if self.task_type == "classification" else None
+        stratify = None
+        if self.task_type == "classification":
+            class_counts = y.value_counts()
+            if not class_counts.empty and class_counts.min() >= 2:
+                stratify = y
+            else:
+                LOGGER.warning(
+                    "Skipping stratified split because at least one class has fewer than 2 samples."
+                )
         X_train, X_test, y_train, y_test = train_test_split(
             X, y, test_size=test_size, random_state=42, stratify=stratify
         )
